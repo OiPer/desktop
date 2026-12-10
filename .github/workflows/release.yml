@@ -93,6 +93,63 @@ jobs:
           git commit -am "Update OiPer to ${{ github.event.release.tag_name }}" || true
           git push
 
+  save-release:
+    runs-on: ubuntu-latest
+    environment: ${{ matrix.environment }}
+    continue-on-error: true
+
+    strategy:
+      fail-fast: false
+      matrix:
+        environment: [production, development]
+
+    steps:
+      - name: Save release to OiPer
+        env:
+          TARGET: ${{ matrix.environment }}
+          OIPER_API_URL: ${{ vars.OIPER_API_URL }}
+          OIPER_RELEASES_TOKEN: ${{ secrets.OIPER_RELEASES_TOKEN }}
+          TAG: ${{ github.event.release.tag_name }}
+          NAME: ${{ github.event.release.name }}
+          RELEASE_URL: ${{ github.event.release.html_url }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
+          PUBLISHED_AT: ${{ github.event.release.published_at }}
+          NOTES: ${{ github.event.release.body }}
+        run: |
+          payload=$(jq -n \
+            --arg version "$TAG" \
+            --arg name "$NAME" \
+            --arg notes "$NOTES" \
+            --arg url "$RELEASE_URL" \
+            --argjson prerelease "$PRERELEASE" \
+            --arg published "$(date -u -d "$PUBLISHED_AT" +%Y-%m-%dT%H:%M:%S.000Z)" \
+            '{version: $version, name: (if $name == "" then null else $name end), notes: $notes, url: $url, prerelease: $prerelease, publishedAt: $published}')
+
+          status=$(curl -s -o response.json -w '%{http_code}' \
+            --retry 3 --retry-delay 60 --retry-connrefused --max-time 30 \
+            -X POST "$OIPER_API_URL/v1/internal/releases" \
+            -H "content-type: application/json" \
+            -H "authorization: Bearer $OIPER_RELEASES_TOKEN" \
+            --data "$payload") || status="unreachable"
+
+          if [ "$status" = "200" ]; then
+            echo "Release $TAG saved on $TARGET."
+            echo "Release **$TAG** saved on **$TARGET**." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if [ "$status" = "unreachable" ]; then
+            reason="server unreachable after 3 retries"
+          else
+            detail=$(jq -r '.error.message // empty' response.json 2>/dev/null || true)
+            reason="HTTP $status${detail:+ $detail}"
+          fi
+
+          echo "Release $TAG was not saved on $TARGET: $reason."
+          echo "Release **$TAG** was not saved on **$TARGET**: $reason. The release is fine; re-run this job once $OIPER_API_URL is ready." >> "$GITHUB_STEP_SUMMARY"
+          echo "::warning title=Release not saved ($TARGET)::$reason"
+          exit 1
+
   notify-subscribers:
     if: ${{ !github.event.release.prerelease }}
     runs-on: ubuntu-latest
